@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Quell.Services.DatabaseProviders;
+using Quell.Services.TimeMachine;
 
 namespace Quell.ViewModels;
 
@@ -70,6 +71,9 @@ public partial class EditCellModalViewModel : ViewModelBase
     public Func<string, Task<(bool Success, string? ErrorMessage)>>? ExecuteQueryDetailedCallback { get; set; }
     public Action<string>? InsertQueryToEditorCallback { get; set; }
     public Action<string>? OnUpdatedCallback { get; set; }
+    public Func<string, string, DatabaseType, string, string, int, string, Task>? OnMutationCommittedCallback { get; set; }
+    public Action<string, IReadOnlyList<(QueryResultRow Row, string ColumnName, string OldValue, string NewValue)>>? OnLocalMutationCommittedCallback { get; set; }
+    public Action<string>? PreviewDryRunCallback { get; set; }
 
     public void Open(QueryResultRow row, string? columnName, string tableName, DatabaseType dbType, IEnumerable<string>? primaryKeys = null)
     {
@@ -367,6 +371,25 @@ public partial class EditCellModalViewModel : ViewModelBase
 
         try
         {
+            var rowsToAudit = IsBatchEdit ? TargetRows.ToList() : new List<QueryResultRow> { TargetRow };
+            var colsToAudit = TargetColumns.Count > 0 ? TargetColumns : new List<string> { ColumnName };
+            var capturedChanges = new List<(QueryResultRow Row, string ColumnName, string OldValue, string NewValue)>();
+            foreach (var r in rowsToAudit)
+            {
+                foreach (var col in colsToAudit)
+                {
+                    string oldVal = r.OriginalValues.TryGetValue(col, out var ov) ? ov : r[col];
+                    capturedChanges.Add((r, col, oldVal, NewValue));
+                }
+            }
+            string inverseSql = InverseSqlGenerator.BuildInverseForBatchUpdate(
+                TableName,
+                colsToAudit,
+                NewValue,
+                rowsToAudit,
+                DatabaseType,
+                PrimaryKeyColumns);
+
             bool success = true;
             string? errorMsg = null;
 
@@ -390,6 +413,7 @@ public partial class EditCellModalViewModel : ViewModelBase
                         foreach (var col in TargetColumns)
                         {
                             r[col] = NewValue;
+                            r.OriginalValues[col] = NewValue;
                         }
                     }
 
@@ -399,11 +423,27 @@ public partial class EditCellModalViewModel : ViewModelBase
                 }
                 else
                 {
-                    TargetRow[TargetColumns.FirstOrDefault() ?? ColumnName] = NewValue;
+                    string targetCol = TargetColumns.FirstOrDefault() ?? ColumnName;
+                    TargetRow[targetCol] = NewValue;
+                    TargetRow.OriginalValues[targetCol] = NewValue;
                     InsertQueryToEditorCallback?.Invoke(query);
                     string singleLineQuery = query.Replace("\n", " ");
                     OnUpdatedCallback?.Invoke($"Updated 1 row: {singleLineQuery}");
                 }
+
+                if (OnMutationCommittedCallback != null && !string.IsNullOrWhiteSpace(inverseSql))
+                {
+                    string opType = IsBatchEdit ? "BATCH_UPDATE" : "UPDATE";
+                    string summary = IsBatchEdit
+                        ? $"Edit {BatchCellCount} cell(s) in {TableName} ({string.Join(", ", colsToAudit)})"
+                        : $"Edit {TableName}.{ColumnName} ({RowIdText})";
+                    await OnMutationCommittedCallback.Invoke(opType, TableName, DatabaseType, query, inverseSql, rowsToAudit.Count, summary);
+                }
+
+                string localSummary = IsBatchEdit
+                    ? $"Edit {BatchCellCount} cell(s) in {TableName}"
+                    : $"Edit {TableName}.{ColumnName}";
+                OnLocalMutationCommittedCallback?.Invoke(localSummary, capturedChanges);
 
                 IsOpen = false;
             }
@@ -435,6 +475,17 @@ public partial class EditCellModalViewModel : ViewModelBase
             OnUpdatedCallback?.Invoke($"Query copied to SQL editor: {GeneratedQuery.Replace("\n", " ")}");
         }
         IsOpen = false;
+    }
+
+    [RelayCommand]
+    public void PreviewDryRun()
+    {
+        if (!string.IsNullOrWhiteSpace(GeneratedQuery))
+        {
+            string sql = GeneratedQuery;
+            IsOpen = false;
+            PreviewDryRunCallback?.Invoke(sql);
+        }
     }
 
     [RelayCommand]
