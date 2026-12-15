@@ -1417,11 +1417,66 @@ sealed class Program
             }
             await vm.ExportModal.ExportAsync();
             Console.WriteLine($"Export Status: {vm.ExportModal.StatusMessage}, File: {vm.ExportModal.FilePath}");
-            if (System.IO.File.Exists(vm.ExportModal.FilePath))
+            if (!System.IO.File.Exists(vm.ExportModal.FilePath))
             {
-                Console.WriteLine($"Exported file verified on disk: size = {new System.IO.FileInfo(vm.ExportModal.FilePath).Length} bytes");
+                throw new Exception("QuickExportExcel did not produce an output file on disk!");
+            }
+            Console.WriteLine($"Exported file verified on disk: size = {new System.IO.FileInfo(vm.ExportModal.FilePath).Length} bytes");
+            var exportedSheet = Quell.Services.ExcelDataService.ReadSpreadsheet(vm.ExportModal.FilePath);
+            if (exportedSheet.Headers.Count == 0)
+            {
+                throw new Exception("QuickExportExcel .xlsx output could not be read back as valid OpenXML!");
             }
             vm.ExportModal.Close();
+
+            // A2. Query Results Export to genuine OpenXML .xlsx & valid JSON
+            var qRow1 = new Quell.ViewModels.QueryResultRow { RowIndex = 1 };
+            qRow1.SetRawValue("id", "1");
+            qRow1.SetRawValue("title", "گزارش تست");
+            qRow1.SetRawValue("notes", "line1\nline2 \\ \"quoted\"");
+            vm.SampleQueryResult.SetResults(
+                new System.Collections.Generic.List<string> { "id", "title", "notes" },
+                new System.Collections.Generic.List<Quell.ViewModels.QueryResultRow> { qRow1 },
+                "4 ms");
+            vm.OpenExportResultsModal();
+            if (vm.ExportModal.ExportSource != "Active Query Results")
+            {
+                throw new Exception($"Expected OpenExportResultsModal to default to 'Active Query Results', got '{vm.ExportModal.ExportSource}'");
+            }
+            string verifyExportDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"quell_verify_export_{Guid.NewGuid():N}");
+            try
+            {
+                vm.ExportModal.SelectedFormat = "Excel Spreadsheet (*.xlsx)";
+                vm.ExportModal.IncludeHeaders = true;
+                vm.ExportModal.FilePath = System.IO.Path.Combine(verifyExportDir, "query_result.xlsx");
+                await vm.ExportModal.ExportAsync();
+                if (!vm.ExportModal.IsSuccess || !System.IO.File.Exists(vm.ExportModal.FilePath))
+                {
+                    throw new Exception($"Query result Excel export failed: {vm.ExportModal.StatusMessage}");
+                }
+                var readQuerySheet = Quell.Services.ExcelDataService.ReadSpreadsheet(vm.ExportModal.FilePath);
+                if (readQuerySheet.Headers.Count != 3 || readQuerySheet.Rows.Count != 1 || readQuerySheet.Rows[0][1] != "گزارش تست")
+                {
+                    throw new Exception("Query result .xlsx round-trip validation failed!");
+                }
+
+                vm.ExportModal.SelectedFormat = "JSON (JavaScript Object Notation)";
+                if (!vm.ExportModal.FilePath.StartsWith(verifyExportDir, StringComparison.OrdinalIgnoreCase) || !vm.ExportModal.FilePath.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new Exception($"Changing format should preserve chosen directory; got '{vm.ExportModal.FilePath}'");
+                }
+                await vm.ExportModal.ExportAsync();
+                string jsonOut = System.IO.File.ReadAllText(vm.ExportModal.FilePath);
+                System.Text.Json.JsonDocument.Parse(jsonOut);
+            }
+            finally
+            {
+                vm.ExportModal.Close();
+                if (System.IO.Directory.Exists(verifyExportDir))
+                {
+                    System.IO.Directory.Delete(verifyExportDir, recursive: true);
+                }
+            }
 
             // B. Full Database Backup
             await vm.BackupDatabase();

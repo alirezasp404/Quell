@@ -407,9 +407,15 @@ public static class ExcelDataService
     }
 
     /// <summary>
+    /// <summary>
     /// Writes a complete, valid OpenXML Excel workbook (.xlsx).
     /// </summary>
-    public static void CreateXlsx(string filePath, string sheetName, List<string> headers, List<List<string>> rows)
+    public static void CreateXlsx(
+        string filePath,
+        string sheetName,
+        List<string> headers,
+        List<List<string>> rows,
+        bool includeHeaders = true)
     {
         string dir = Path.GetDirectoryName(filePath) ?? string.Empty;
         if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
@@ -424,6 +430,7 @@ public static class ExcelDataService
 
         string cleanSheetName = string.IsNullOrWhiteSpace(sheetName) ? "Sheet1" : Regex.Replace(sheetName, @"[\\/*?:\[\]]", "_");
         if (cleanSheetName.Length > 31) cleanSheetName = cleanSheetName.Substring(0, 31);
+        string escapedSheetName = System.Security.SecurityElement.Escape(SanitizeXmlText(cleanSheetName)) ?? "Sheet1";
 
         using var zipStream = new FileStream(filePath, FileMode.Create, FileAccess.Write);
         using var archive = new ZipArchive(zipStream, ZipArchiveMode.Create);
@@ -472,7 +479,7 @@ public static class ExcelDataService
             writer.Write($@"<?xml version=""1.0"" encoding=""UTF-8"" standalone=""yes""?>
 <workbook xmlns=""http://schemas.openxmlformats.org/spreadsheetml/2006/main"" xmlns:r=""http://schemas.openxmlformats.org/officeDocument/2006/relationships"">
   <sheets>
-    <sheet name=""{cleanSheetName}"" sheetId=""1"" r:id=""rId1""/>
+    <sheet name=""{escapedSheetName}"" sheetId=""1"" r:id=""rId1""/>
   </sheets>
 </workbook>");
         }
@@ -503,18 +510,22 @@ public static class ExcelDataService
         // 6. Build Shared Strings Table
         var stringToIndex = new Dictionary<string, int>(StringComparer.Ordinal);
         var sharedStrings = new List<string>();
+        int totalStringRefs = 0;
 
-        int GetStringIndex(string str)
+        int GetStringIndex(string? str)
         {
-            if (stringToIndex.TryGetValue(str, out int idx)) return idx;
+            string safe = SanitizeXmlText(str);
+            totalStringRefs++;
+            if (stringToIndex.TryGetValue(safe, out int idx)) return idx;
             idx = sharedStrings.Count;
-            sharedStrings.Add(str);
-            stringToIndex[str] = idx;
+            sharedStrings.Add(safe);
+            stringToIndex[safe] = idx;
             return idx;
         }
 
-        var headerIndices = headers.Select(GetStringIndex).ToList();
-        var rowIndices = new List<List<int>>();
+        bool writeHeaderRow = includeHeaders && headers.Count > 0;
+        var headerIndices = writeHeaderRow ? headers.Select(GetStringIndex).ToList() : new List<int>();
+        var rowIndices = new List<List<int>>(rows.Count);
         foreach (var r in rows)
         {
             rowIndices.Add(r.Select(GetStringIndex).ToList());
@@ -525,11 +536,11 @@ public static class ExcelDataService
         using (var writer = new StreamWriter(ssEntry.Open(), Encoding.UTF8))
         {
             writer.Write($@"<?xml version=""1.0"" encoding=""UTF-8"" standalone=""yes""?>
-<sst xmlns=""http://schemas.openxmlformats.org/spreadsheetml/2006/main"" count=""{sharedStrings.Count}"" uniqueCount=""{sharedStrings.Count}"">");
+<sst xmlns=""http://schemas.openxmlformats.org/spreadsheetml/2006/main"" count=""{totalStringRefs}"" uniqueCount=""{sharedStrings.Count}"">");
             foreach (var s in sharedStrings)
             {
                 string escaped = System.Security.SecurityElement.Escape(s) ?? string.Empty;
-                writer.Write($@"<si><t>{escaped}</t></si>");
+                writer.Write($@"<si><t xml:space=""preserve"">{escaped}</t></si>");
             }
             writer.Write("</sst>");
         }
@@ -542,19 +553,24 @@ public static class ExcelDataService
 <worksheet xmlns=""http://schemas.openxmlformats.org/spreadsheetml/2006/main"">
   <sheetData>");
 
-            // Row 1: Headers (bold style s="1")
-            writer.Write(@"<row r=""1"">");
-            for (int c = 0; c < headerIndices.Count; c++)
+            int rowOffset = 1;
+            if (writeHeaderRow)
             {
-                string cellRef = $"{IndexToColumnLetter(c)}1";
-                writer.Write($@"<c r=""{cellRef}"" t=""s"" s=""1""><v>{headerIndices[c]}</v></c>");
+                // Row 1: Headers (bold style s="1")
+                writer.Write(@"<row r=""1"">");
+                for (int c = 0; c < headerIndices.Count; c++)
+                {
+                    string cellRef = $"{IndexToColumnLetter(c)}1";
+                    writer.Write($@"<c r=""{cellRef}"" t=""s"" s=""1""><v>{headerIndices[c]}</v></c>");
+                }
+                writer.Write("</row>");
+                rowOffset = 2;
             }
-            writer.Write("</row>");
 
-            // Rows 2..N: Data
+            // Data rows
             for (int r = 0; r < rowIndices.Count; r++)
             {
-                int rowNum = r + 2;
+                int rowNum = r + rowOffset;
                 writer.Write($@"<row r=""{rowNum}"">");
                 for (int c = 0; c < rowIndices[r].Count; c++)
                 {
@@ -567,6 +583,27 @@ public static class ExcelDataService
             writer.Write(@"</sheetData>
 </worksheet>");
         }
+    }
+
+    private static string SanitizeXmlText(string? value)
+    {
+        if (string.IsNullOrEmpty(value)) return string.Empty;
+
+        StringBuilder? sb = null;
+        for (int i = 0; i < value.Length; i++)
+        {
+            char ch = value[i];
+            bool valid = ch == '\t' || ch == '\n' || ch == '\r' || ch >= 0x20;
+            if (!valid)
+            {
+                sb ??= new StringBuilder(value, 0, i, value.Length);
+            }
+            else
+            {
+                sb?.Append(ch);
+            }
+        }
+        return sb?.ToString() ?? value;
     }
 
     #region Helper Methods

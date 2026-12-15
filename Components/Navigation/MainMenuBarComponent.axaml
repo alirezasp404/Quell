@@ -40,7 +40,7 @@
                         <MenuItem Header="Users &amp; Permissions..." 
                                   Command="{Binding $parent[TopLevel].((vm:MainViewModel)DataContext).OpenUserManagementModalCommand}" />
                         <MenuItem Header="Export Results to File..." 
-                                  Command="{Binding $parent[TopLevel].((vm:MainViewModel)DataContext).ExportModal.OpenCommand}" />
+                                  Command="{Binding $parent[TopLevel].((vm:MainViewModel)DataContext).OpenExportResultsModalCommand}" />
                         <Separator />
                         <MenuItem Header="New Query" 
                                   InputGesture="Ctrl+N" 

@@ -89,10 +89,17 @@ public partial class ExportDataModalViewModel : ViewModelBase
 
     public void UpdateSuggestedFilePath()
     {
-        string desktopPath = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-        if (string.IsNullOrEmpty(desktopPath))
+        string targetDir = !string.IsNullOrWhiteSpace(FilePath)
+            ? Path.GetDirectoryName(FilePath) ?? string.Empty
+            : string.Empty;
+
+        if (string.IsNullOrWhiteSpace(targetDir))
         {
-            desktopPath = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+            targetDir = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            if (string.IsNullOrEmpty(targetDir))
+            {
+                targetDir = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+            }
         }
 
         string baseName = "export_results";
@@ -101,15 +108,18 @@ public partial class ExportDataModalViewModel : ViewModelBase
             baseName = SelectedTable.Replace(".", "_").Replace("[", "").Replace("]", "").Replace("\"", "");
         }
 
-        string ext = ".xlsx";
-        if (SelectedFormat.Contains("CSV", StringComparison.OrdinalIgnoreCase)) ext = ".csv";
-        else if (SelectedFormat.Contains("JSON", StringComparison.OrdinalIgnoreCase)) ext = ".json";
-        else if (SelectedFormat.Contains("SQL", StringComparison.OrdinalIgnoreCase)) ext = ".sql";
-        else if (SelectedFormat.Contains("TSV", StringComparison.OrdinalIgnoreCase)) ext = ".tsv";
-        else if (SelectedFormat.Contains("HTML", StringComparison.OrdinalIgnoreCase)) ext = ".html";
-        else if (SelectedFormat.Contains("Excel", StringComparison.OrdinalIgnoreCase)) ext = ".xlsx";
+        string ext = GetSelectedExtension();
+        FilePath = Path.Combine(targetDir, $"{baseName}.{ext}");
+    }
 
-        FilePath = Path.Combine(desktopPath, $"{baseName}{ext}");
+    private string GetSelectedExtension()
+    {
+        if (SelectedFormat.Contains("CSV", StringComparison.OrdinalIgnoreCase)) return "csv";
+        if (SelectedFormat.Contains("JSON", StringComparison.OrdinalIgnoreCase)) return "json";
+        if (SelectedFormat.Contains("SQL", StringComparison.OrdinalIgnoreCase)) return "sql";
+        if (SelectedFormat.Contains("TSV", StringComparison.OrdinalIgnoreCase)) return "tsv";
+        if (SelectedFormat.Contains("HTML", StringComparison.OrdinalIgnoreCase)) return "html";
+        return "xlsx";
     }
 
     public void SetAvailableTables(IEnumerable<string> tables, string? defaultSelected = null)
@@ -153,9 +163,17 @@ public partial class ExportDataModalViewModel : ViewModelBase
         StatusMessage = "Exporting data...";
         HasStatusMessage = true;
 
+        string targetPath = FilePath.Trim();
+        string ext = GetSelectedExtension();
+        if (!string.IsNullOrWhiteSpace(targetPath) && !Path.HasExtension(targetPath))
+        {
+            targetPath = $"{targetPath}.{ext}";
+            FilePath = targetPath;
+        }
+
         if (PerformExportCallback != null)
         {
-            var res = await PerformExportCallback.Invoke(ExportSource, SelectedTable ?? string.Empty, IncludeHeaders, FilePath);
+            var res = await PerformExportCallback.Invoke(ExportSource, SelectedTable ?? string.Empty, IncludeHeaders, targetPath);
             IsSuccess = res.Success;
             StatusMessage = res.Message;
             if (res.Success)
@@ -175,12 +193,7 @@ public partial class ExportDataModalViewModel : ViewModelBase
     {
         if (topLevel?.StorageProvider == null) return;
 
-        string ext = "xlsx";
-        if (SelectedFormat.Contains("CSV", StringComparison.OrdinalIgnoreCase)) ext = "csv";
-        else if (SelectedFormat.Contains("JSON", StringComparison.OrdinalIgnoreCase)) ext = "json";
-        else if (SelectedFormat.Contains("SQL", StringComparison.OrdinalIgnoreCase)) ext = "sql";
-        else if (SelectedFormat.Contains("TSV", StringComparison.OrdinalIgnoreCase)) ext = "tsv";
-        else if (SelectedFormat.Contains("HTML", StringComparison.OrdinalIgnoreCase)) ext = "html";
+        string ext = GetSelectedExtension();
 
         string suggestedName = Path.GetFileNameWithoutExtension(FilePath);
         if (string.IsNullOrEmpty(suggestedName)) suggestedName = "export_results";
@@ -189,7 +202,12 @@ public partial class ExportDataModalViewModel : ViewModelBase
         {
             Title = "Save Export File",
             SuggestedFileName = suggestedName,
-            DefaultExtension = ext
+            DefaultExtension = ext,
+            FileTypeChoices = new[]
+            {
+                new FilePickerFileType(SelectedFormat) { Patterns = new[] { $"*.{ext}" } },
+                FilePickerFileTypes.All
+            }
         });
 
         if (file != null)

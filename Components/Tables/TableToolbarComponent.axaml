@@ -166,8 +166,8 @@
                 <Button Classes="classic-tool-btn" 
                         Height="23" 
                         Padding="6,2"
-                        Command="{Binding $parent[TopLevel].((vm:MainViewModel)DataContext).ExportModal.OpenCommand}"
-                        ToolTip.Tip="Export table rows (CSV, JSON, SQL, TSV)">
+                        Command="{Binding $parent[TopLevel].((vm:MainViewModel)DataContext).OpenExportResultsModalCommand}"
+                        ToolTip.Tip="Export query results or table rows (Excel, CSV, JSON, SQL, TSV)">
                     <StackPanel Orientation="Horizontal" Spacing="5">
                         <materialIcons:MaterialIcon Kind="Download" Width="12" Height="12" VerticalAlignment="Center"/>
                         <TextBlock Text="Export..." VerticalAlignment="Center"/>

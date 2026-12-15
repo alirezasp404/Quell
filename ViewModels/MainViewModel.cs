@@ -1582,6 +1582,17 @@ public partial class MainViewModel : ViewModelBase
     public void OpenExportTableModal()
     {
         PopulateExportModalTables();
+        ExportModal.ExportSource = "Specific Database Table";
+        ExportModal.Open();
+    }
+
+    [RelayCommand]
+    public void OpenExportResultsModal()
+    {
+        PopulateExportModalTables();
+        ExportModal.ExportSource = SampleQueryResult.Rows.Count > 0
+            ? "Active Query Results"
+            : "Specific Database Table";
         ExportModal.Open();
     }
 
@@ -2095,24 +2106,34 @@ public partial class MainViewModel : ViewModelBase
             }
 
             string ext = System.IO.Path.GetExtension(filePath).ToLowerInvariant();
-            if (ext is ".xlsx" or ".xml")
+            if (ext == ".xlsx")
             {
-                string excelContent = GenerateExcelXml(columns, rows);
+                string sheetName = source.Contains("Table", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(tableName)
+                    ? tableName.Trim('[', ']', '"', '`')
+                    : (!string.IsNullOrWhiteSpace(SampleQueryResult.CurrentTableName)
+                        ? SampleQueryResult.CurrentTableName.Trim('[', ']', '"', '`')
+                        : "QueryResults");
+
+                var rowValues = rows
+                    .Select(row => columns.Select(col => row.GetValueOrDefault(col, string.Empty)).ToList())
+                    .ToList();
+
+                await Task.Run(() => ExcelDataService.CreateXlsx(filePath, sheetName, columns, rowValues, includeHeaders));
+            }
+            else if (ext == ".xml")
+            {
+                string excelContent = GenerateExcelXml(columns, rows, includeHeaders);
                 await System.IO.File.WriteAllTextAsync(filePath, excelContent, System.Text.Encoding.UTF8);
             }
             else if (ext == ".json")
             {
-                var sb = new System.Text.StringBuilder();
-                sb.AppendLine("[");
-                for (int i = 0; i < rows.Count; i++)
+                var jsonOptions = new System.Text.Json.JsonSerializerOptions
                 {
-                    sb.Append("  { ");
-                    var pairs = rows[i].Select(kv => $"\"{kv.Key.Replace("\"", "\\\"")}\": \"{kv.Value.Replace("\"", "\\\"")}\"");
-                    sb.Append(string.Join(", ", pairs));
-                    sb.AppendLine(i < rows.Count - 1 ? " }," : " }");
-                }
-                sb.AppendLine("]");
-                await System.IO.File.WriteAllTextAsync(filePath, sb.ToString(), System.Text.Encoding.UTF8);
+                    WriteIndented = true,
+                    Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+                };
+                string jsonContent = System.Text.Json.JsonSerializer.Serialize(rows, jsonOptions);
+                await System.IO.File.WriteAllTextAsync(filePath, jsonContent, System.Text.Encoding.UTF8);
             }
             else if (ext == ".sql")
             {
@@ -2176,7 +2197,7 @@ public partial class MainViewModel : ViewModelBase
         return val;
     }
 
-    private static string GenerateExcelXml(List<string> columns, List<Dictionary<string, string>> rows)
+    private static string GenerateExcelXml(List<string> columns, List<Dictionary<string, string>> rows, bool includeHeaders = true)
     {
         var sb = new System.Text.StringBuilder();
         sb.AppendLine("<?xml version=\"1.0\"?>");
@@ -2194,12 +2215,15 @@ public partial class MainViewModel : ViewModelBase
         sb.AppendLine(" <Worksheet ss:Name=\"ExportedData\">");
         sb.AppendLine("  <Table>");
 
-        sb.AppendLine("   <Row ss:StyleID=\"HeaderStyle\">");
-        foreach (var col in columns)
+        if (includeHeaders)
         {
-            sb.AppendLine($"    <Cell><Data ss:Type=\"String\">{System.Security.SecurityElement.Escape(col)}</Data></Cell>");
+            sb.AppendLine("   <Row ss:StyleID=\"HeaderStyle\">");
+            foreach (var col in columns)
+            {
+                sb.AppendLine($"    <Cell><Data ss:Type=\"String\">{System.Security.SecurityElement.Escape(col)}</Data></Cell>");
+            }
+            sb.AppendLine("   </Row>");
         }
-        sb.AppendLine("   </Row>");
 
         foreach (var row in rows)
         {
