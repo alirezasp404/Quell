@@ -404,11 +404,18 @@ public partial class MainViewModel : ViewModelBase
         // Listen for live database connection changes to update the UI badge and reload available databases
         DatabaseSessionService.Instance.ConnectionChanged += () =>
         {
-            SampleQueryResult.IsConnectedToDatabase = HasActiveDatabaseConnection();
-            Navbar.UpdateConnectionStatus();
-            Terminal.UpdateConnectionContext(DatabaseSessionService.Instance.ActiveConfig);
-            NotifyTargetSwitcherProperties();
-            _ = RefreshAvailableDatabasesAsync();
+            try
+            {
+                SampleQueryResult.IsConnectedToDatabase = HasActiveDatabaseConnection();
+                Navbar.UpdateConnectionStatus();
+                Terminal.UpdateConnectionContext(DatabaseSessionService.Instance.ActiveConfig);
+                NotifyTargetSwitcherProperties();
+                _ = RefreshAvailableDatabasesAsync();
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[MainViewModel] ConnectionChanged handler error: {ex.Message}");
+            }
         };
 
         // Initialize SQLite local storage, load available databases and tables
@@ -453,13 +460,53 @@ public partial class MainViewModel : ViewModelBase
     }
 
     private bool _isUpdatingTargetSilently;
+    private bool _isRefreshingAvailableDbs;
+    private bool _refreshAvailableDbsRequested;
+    private bool _isRefreshingSwitcherDbs;
+    private bool _refreshSwitcherDbsRequested;
 
     public async Task RefreshAvailableDatabasesAsync()
+    {
+        if (!Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
+        {
+            await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(RefreshAvailableDatabasesAsync);
+            return;
+        }
+
+        if (_isRefreshingAvailableDbs)
+        {
+            _refreshAvailableDbsRequested = true;
+            return;
+        }
+
+        _isRefreshingAvailableDbs = true;
+        try
+        {
+            do
+            {
+                _refreshAvailableDbsRequested = false;
+                await RefreshAvailableDatabasesInternalAsync();
+            } while (_refreshAvailableDbsRequested);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MainViewModel] RefreshAvailableDatabasesAsync error: {ex.Message}");
+        }
+        finally
+        {
+            _isRefreshingAvailableDbs = false;
+        }
+    }
+
+    private async Task RefreshAvailableDatabasesInternalAsync()
     {
         var conns = (await Quell.Services.DatabaseStorageService.Instance.GetRecentConnectionsAsync())
             .Where(c => !c.Server.Contains("quell", StringComparison.OrdinalIgnoreCase) && !c.DatabaseName.Contains("quell", StringComparison.OrdinalIgnoreCase) && !c.Server.Contains("fdb_studio", StringComparison.OrdinalIgnoreCase) && !c.DatabaseName.Contains("fdb_studio", StringComparison.OrdinalIgnoreCase))
             .ToList();
         var currentSelectedKey = SelectedTargetDatabase?.Key;
+        var activeSessionKey = DatabaseSessionService.Instance.IsConnected
+            ? DatabaseSessionService.Instance.ActiveSession?.Key
+            : null;
 
         AvailableTargetDatabases.Clear();
         TargetDatabaseItem? itemToSelect = null;
@@ -486,7 +533,11 @@ public partial class MainViewModel : ViewModelBase
 
             AvailableTargetDatabases.Add(targetItem);
 
-            if (key == currentSelectedKey)
+            if (!string.IsNullOrEmpty(activeSessionKey) && key == activeSessionKey)
+            {
+                itemToSelect = targetItem;
+            }
+            else if (itemToSelect == null && key == currentSelectedKey)
             {
                 itemToSelect = targetItem;
             }
@@ -543,26 +594,53 @@ public partial class MainViewModel : ViewModelBase
 
     public async Task RefreshServerDatabasesForSwitcherAsync()
     {
+        if (!Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
+        {
+            await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(RefreshServerDatabasesForSwitcherAsync);
+            return;
+        }
+
+        if (_isRefreshingSwitcherDbs)
+        {
+            _refreshSwitcherDbsRequested = true;
+            return;
+        }
+
+        _isRefreshingSwitcherDbs = true;
         try
         {
-            string? key = ResolveActiveSessionKey();
-            _activeServerDatabaseNames.Clear();
-
-            if (!string.IsNullOrEmpty(key) && DatabaseSessionService.Instance.IsSessionOpen(key))
+            do
             {
-                var dbs = await Task.Run(() => DatabaseSessionService.Instance.GetServerDatabasesAsync(key));
-                _activeServerDatabaseNames.AddRange(dbs);
-            }
-            else if (SelectedTargetDatabase != null && !string.IsNullOrWhiteSpace(SelectedTargetDatabase.DatabaseName))
-            {
-                _activeServerDatabaseNames.Add(SelectedTargetDatabase.DatabaseName);
-            }
+                _refreshSwitcherDbsRequested = false;
+                string? key = ResolveActiveSessionKey();
+                List<string> fetched;
 
+                if (!string.IsNullOrEmpty(key) && DatabaseSessionService.Instance.IsSessionOpen(key))
+                {
+                    fetched = await Task.Run(() => DatabaseSessionService.Instance.GetServerDatabasesAsync(key));
+                }
+                else if (SelectedTargetDatabase != null && !string.IsNullOrWhiteSpace(SelectedTargetDatabase.DatabaseName))
+                {
+                    fetched = new List<string> { SelectedTargetDatabase.DatabaseName };
+                }
+                else
+                {
+                    fetched = new List<string>();
+                }
+
+                _activeServerDatabaseNames.Clear();
+                _activeServerDatabaseNames.AddRange(fetched);
+                ApplySwitcherFilter();
+            } while (_refreshSwitcherDbsRequested);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MainViewModel] RefreshServerDatabasesForSwitcherAsync error: {ex.Message}");
             ApplySwitcherFilter();
         }
-        catch
+        finally
         {
-            ApplySwitcherFilter();
+            _isRefreshingSwitcherDbs = false;
         }
     }
 
@@ -607,48 +685,57 @@ public partial class MainViewModel : ViewModelBase
     {
         if (string.IsNullOrWhiteSpace(databaseName)) return;
 
-        string? key = ResolveActiveSessionKey();
-        if (!string.IsNullOrEmpty(key) && DatabaseSessionService.Instance.IsSessionOpen(key))
+        try
         {
-            bool switched = await Task.Run(() => DatabaseSessionService.Instance.SwitchActiveDatabaseCatalogAsync(databaseName, key));
-            if (switched)
+            string? key = ResolveActiveSessionKey();
+            if (!string.IsNullOrEmpty(key) && DatabaseSessionService.Instance.IsSessionOpen(key))
             {
-                if (SelectedTargetDatabase != null &&
-                    (SelectedTargetDatabase.DatabaseType == DatabaseType.MSSQL || SelectedTargetDatabase.DatabaseType == DatabaseType.MySQL))
+                bool switched = await Task.Run(() => DatabaseSessionService.Instance.SwitchActiveDatabaseCatalogAsync(databaseName, key));
+                if (switched)
                 {
-                    SelectedTargetDatabase.DatabaseName = databaseName;
-                    SelectedTargetDatabase.DisplayName = databaseName;
+                    if (SelectedTargetDatabase != null &&
+                        (SelectedTargetDatabase.DatabaseType == DatabaseType.MSSQL || SelectedTargetDatabase.DatabaseType == DatabaseType.MySQL))
+                    {
+                        SelectedTargetDatabase.DatabaseName = databaseName;
+                        SelectedTargetDatabase.DisplayName = databaseName;
+                    }
+                    await RefreshAvailableDatabasesAsync();
+                    NotifyTargetSwitcherProperties();
+                    ApplySwitcherFilter();
+                    SampleQueryResult.TargetDatabaseName = SelectedTargetDatabase?.FullDisplayName ?? databaseName;
+                    Navbar.UpdateConnectionStatus();
+                    await Sidebar.RefreshAsync();
                 }
-                await RefreshAvailableDatabasesAsync();
-                NotifyTargetSwitcherProperties();
-                ApplySwitcherFilter();
-                SampleQueryResult.TargetDatabaseName = SelectedTargetDatabase?.FullDisplayName ?? databaseName;
-                Navbar.UpdateConnectionStatus();
-                await Sidebar.RefreshAsync();
+                return;
             }
-            return;
+
+            var current = SelectedTargetDatabase;
+            if (current == null) return;
+
+            var config = new DatabaseConnectionConfig
+            {
+                Id = 0,
+                DatabaseType = current.DatabaseType,
+                Server = current.Server,
+                Port = current.Port,
+                Database = databaseName,
+                AuthType = current.AuthType,
+                Username = current.Username,
+                Password = current.Password ?? string.Empty,
+                FilePath = current.Server,
+                TrustServerCertificate = true
+            };
+
+            await Task.Run(() => DatabaseSessionService.Instance.ConnectAsync(config));
+            await RefreshAvailableDatabasesAsync();
+            await Sidebar.RefreshAsync();
         }
-
-        var current = SelectedTargetDatabase;
-        if (current == null) return;
-
-        var config = new DatabaseConnectionConfig
+        catch (Exception ex)
         {
-            Id = 0,
-            DatabaseType = current.DatabaseType,
-            Server = current.Server,
-            Port = current.Port,
-            Database = databaseName,
-            AuthType = current.AuthType,
-            Username = current.Username,
-            Password = current.Password ?? string.Empty,
-            FilePath = current.Server,
-            TrustServerCertificate = true
-        };
-
-        await Task.Run(() => DatabaseSessionService.Instance.ConnectAsync(config));
-        await RefreshAvailableDatabasesAsync();
-        await Sidebar.RefreshAsync();
+            Console.WriteLine($"[MainViewModel] SwitchDatabaseOnActiveServerAsync error: {ex.Message}");
+            SampleQueryResult.LastQueryMessage = $"Failed to switch database: {ex.Message}";
+            SampleQueryResult.HasLastQueryMessage = true;
+        }
     }
 
     [RelayCommand]
@@ -705,37 +792,52 @@ public partial class MainViewModel : ViewModelBase
     public async Task ActivateDatabaseConnectionAsync(ConnectionRecord record)
     {
         if (record == null) return;
-        string key = record.Id > 0 ? $"id_{record.Id}" : $"{record.DatabaseType}_{record.Server}_{record.Port}_{record.DatabaseName}";
-
-        if (!DatabaseSessionService.Instance.IsSessionOpen(key))
+        try
         {
-            var config = new DatabaseConnectionConfig
+            string key = record.Id > 0 ? $"id_{record.Id}" : $"{record.DatabaseType}_{record.Server}_{record.Port}_{record.DatabaseName}";
+
+            if (!DatabaseSessionService.Instance.IsSessionOpen(key))
             {
-                Id = record.Id,
-                DatabaseType = record.DatabaseType,
-                Server = record.Server,
-                Port = record.Port,
-                Database = record.DatabaseName,
-                AuthType = record.AuthType,
-                Username = record.Username,
-                Password = record.Password ?? string.Empty,
-                FilePath = record.Server,
-                TrustServerCertificate = true
-            };
-            await DatabaseSessionService.Instance.ConnectAsync(config);
-        }
-        else
-        {
-            DatabaseSessionService.Instance.SetActiveSession(key);
-        }
+                var config = new DatabaseConnectionConfig
+                {
+                    Id = record.Id,
+                    DatabaseType = record.DatabaseType,
+                    Server = record.Server,
+                    Port = record.Port,
+                    Database = record.DatabaseName,
+                    AuthType = record.AuthType,
+                    Username = record.Username,
+                    Password = record.Password ?? string.Empty,
+                    FilePath = record.Server,
+                    TrustServerCertificate = true
+                };
+                var res = await DatabaseSessionService.Instance.ConnectAsync(config);
+                if (!res.Success)
+                {
+                    SampleQueryResult.LastQueryMessage = $"Could not connect: {res.Message}";
+                    SampleQueryResult.HasLastQueryMessage = true;
+                    return;
+                }
+            }
+            else
+            {
+                DatabaseSessionService.Instance.SetActiveSession(key);
+            }
 
-        await RefreshAvailableDatabasesAsync();
-        var match = AvailableTargetDatabases.FirstOrDefault(d => d.Key == key);
-        if (match != null)
-        {
-            SelectedTargetDatabase = match;
+            await RefreshAvailableDatabasesAsync();
+            var match = AvailableTargetDatabases.FirstOrDefault(d => d.Key == key);
+            if (match != null)
+            {
+                SelectedTargetDatabase = match;
+            }
+            await Sidebar.RefreshAsync();
         }
-        await Sidebar.RefreshAsync();
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MainViewModel] ActivateDatabaseConnectionAsync error: {ex.Message}");
+            SampleQueryResult.LastQueryMessage = $"Connection switch error: {ex.Message}";
+            SampleQueryResult.HasLastQueryMessage = true;
+        }
     }
 
     private CancellationTokenSource? _activeQueryCts;

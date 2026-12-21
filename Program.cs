@@ -14,11 +14,18 @@ sealed class Program
         AppDomain.CurrentDomain.UnhandledException += (s, e) =>
         {
             Console.WriteLine($"[UnhandledException]: {e.ExceptionObject}");
+            WriteCrashLog("AppDomain.UnhandledException", e.ExceptionObject);
         };
         TaskScheduler.UnobservedTaskException += (s, e) =>
         {
             Console.WriteLine($"[UnobservedTaskException]: {e.Exception}");
+            WriteCrashLog("TaskScheduler.UnobservedTaskException", e.Exception);
             e.SetObserved();
+        };
+        Avalonia.Threading.Dispatcher.UIThread.UnhandledException += (s, e) =>
+        {
+            Console.WriteLine($"[Dispatcher.UnhandledException]: {e.Exception}");
+            WriteCrashLog("Dispatcher.UIThread.UnhandledException", e.Exception);
         };
 
         if (args.Length > 0 && args[0] == "--verify")
@@ -3281,5 +3288,23 @@ sealed class Program
         Quell.Services.HardwareGraphicsService.Instance.ConfigureAppBuilder(builder);
 
         return builder;
+    }
+
+    private static void WriteCrashLog(string source, object? exceptionObject)
+    {
+        try
+        {
+            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            if (string.IsNullOrEmpty(appData)) return;
+            string dir = System.IO.Path.Combine(appData, "Quell");
+            System.IO.Directory.CreateDirectory(dir);
+            string logPath = System.IO.Path.Combine(dir, "crash.log");
+            string entry = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] [{source}]{Environment.NewLine}{exceptionObject}{Environment.NewLine}{new string('-', 60)}{Environment.NewLine}";
+            System.IO.File.AppendAllText(logPath, entry);
+        }
+        catch
+        {
+            // Logging must never mask the original exception
+        }
     }
 }

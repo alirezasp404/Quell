@@ -5,7 +5,9 @@ using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
+using AvaloniaEdit.Document;
 using AvaloniaEdit.Rendering;
+using System.Threading.Tasks;
 using Quell.Services;
 using Quell.ViewModels;
 
@@ -187,6 +189,116 @@ public partial class EditorComponent : UserControl
         mainVm?.RunSelectionInTerminalCommand.Execute(textToSend);
     }
 
+    public async void OnCopyClicked(object? sender, RoutedEventArgs e)
+    {
+        await CopySelectionAsync();
+    }
+
+    public async Task<bool> CopySelectionAsync()
+    {
+        try
+        {
+            if (CodeEditor?.Document == null) return false;
+
+            string text = CodeEditor.SelectedText ?? string.Empty;
+            if (string.IsNullOrEmpty(text) && CodeEditor.Options.CutCopyWholeLine && CodeEditor.Document.LineCount > 0)
+            {
+                int lineNum = Math.Clamp(CodeEditor.TextArea.Caret.Line, 1, CodeEditor.Document.LineCount);
+                var line = CodeEditor.Document.GetLineByNumber(lineNum);
+                text = CodeEditor.Document.GetText(line.Offset, line.TotalLength);
+            }
+
+            if (string.IsNullOrEmpty(text)) return false;
+
+            text = TextUtilities.NormalizeNewLines(text, Environment.NewLine);
+            return await ClipboardService.CopyTextAsync(text, CodeEditor);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[EditorComponent.CopySelectionAsync Exception]: {ex.Message}");
+            return false;
+        }
+    }
+
+    public void CutSelection() => CodeEditor?.Cut();
+    public void PasteClipboard() => CodeEditor?.Paste();
+    public void UndoEdit()
+    {
+        if (CodeEditor?.CanUndo == true)
+        {
+            HideCompletion();
+            CodeEditor.Undo();
+        }
+    }
+    public void RedoEdit()
+    {
+        if (CodeEditor?.CanRedo == true)
+        {
+            HideCompletion();
+            CodeEditor.Redo();
+        }
+    }
+
+    private bool HandleClipboardKeys(KeyEventArgs e)
+    {
+        if (CodeEditor == null) return false;
+
+        bool editorFocused = CodeEditor.IsKeyboardFocusWithin || CodeEditor.TextArea.IsKeyboardFocusWithin;
+        if (!editorFocused) return false;
+
+        bool isPrimaryMod = e.KeyModifiers is KeyModifiers.Control or KeyModifiers.Meta;
+        if (!isPrimaryMod) return false;
+
+        // Always handle Copy via resilient ClipboardService and PhysicalKey (supports non-Latin layouts like Persian)
+        if (e.Key == Key.C || e.PhysicalKey == PhysicalKey.C || (e.Key == Key.Insert && e.KeyModifiers == KeyModifiers.Control))
+        {
+            _ = CopySelectionAsync();
+            e.Handled = true;
+            return true;
+        }
+
+        // Fallback for non-Latin layouts (Key.None) or when focus lands on TextEditor wrapper rather than TextArea
+        bool needsFallback = e.Key == Key.None || !CodeEditor.TextArea.IsKeyboardFocusWithin;
+        if (!needsFallback) return false;
+
+        if (e.PhysicalKey == PhysicalKey.X)
+        {
+            CodeEditor.Cut();
+            e.Handled = true;
+            return true;
+        }
+
+        if (e.PhysicalKey == PhysicalKey.V)
+        {
+            CodeEditor.Paste();
+            e.Handled = true;
+            return true;
+        }
+
+        if (e.PhysicalKey == PhysicalKey.A)
+        {
+            CodeEditor.SelectAll();
+            e.Handled = true;
+            return true;
+        }
+
+        if (e.PhysicalKey == PhysicalKey.Z)
+        {
+            UndoEdit();
+            e.Handled = true;
+            return true;
+        }
+
+        if (e.PhysicalKey == PhysicalKey.Y)
+        {
+            RedoEdit();
+            e.Handled = true;
+            return true;
+        }
+
+        return false;
+    }
+
     private void OnTunnelKeyDown(object? sender, KeyEventArgs e)
     {
         // 0. Run in Terminal shortcut (Ctrl+Shift+Enter)
@@ -196,6 +308,9 @@ public partial class EditorComponent : UserControl
             OnRunInTerminalClicked(this, new RoutedEventArgs());
             return;
         }
+
+        // 0b. Resilient Copy / Clipboard handling (supports non-Latin keyboard layouts & wrapper focus)
+        if (HandleClipboardKeys(e)) return;
 
         // 1. First priority: Handle Zoom shortcuts (Ctrl++, Ctrl+-, Ctrl+0)
         if (HandleZoomKeys(e)) return;
