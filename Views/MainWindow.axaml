@@ -15,7 +15,7 @@
         Background="{DynamicResource AppBackgroundBrush}">
 
     <!-- Modern Desktop Layout: Navbar (Top), Dynamic Center Workspace, Status Bar (Bottom) -->
-    <Grid RowDefinitions="Auto, *, Auto">
+    <Grid x:Name="WindowRootGrid" RowDefinitions="Auto, *, Auto">
         
         <!-- 1. FIXED TOP NAVBAR -->
         <components:NavbarComponent x:Name="MainNavbar" Grid.Row="0" DataContext="{Binding Navbar}" />

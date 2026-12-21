@@ -1,8 +1,14 @@
 using System;
 using System.ComponentModel;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
+using Avalonia.Media;
+using Avalonia.Threading;
 using Quell.Services;
 using Quell.ViewModels;
 
@@ -10,9 +16,93 @@ namespace Quell.Views;
 
 public partial class MainWindow : Window
 {
+    private const int GwlStyle = -16;
+    private const int GwlExStyle = -20;
+    private const uint WsCaption = 0x00C00000;
+    private const uint WsSysMenu = 0x00080000;
+    private const long WsExLayered = 0x00080000L;
+    private const uint LwaAlpha = 0x00000002;
+    private const uint WmStyleChanging = 0x007C;
+    private const uint WmNcCalcSize = 0x0083;
+    private const uint MonitorDefaultToNearest = 2;
+    private const uint SwpNoSize = 0x0001;
+    private const uint SwpNoMove = 0x0002;
+    private const uint SwpNoZOrder = 0x0004;
+    private const uint SwpNoActivate = 0x0010;
+    private const uint SwpFrameChanged = 0x0020;
+    private const int DwmwaTransitionsForceDisabled = 3;
+    private const int DwmwaWindowCornerPreference = 33;
+    private const int DwmwcpRound = 2;
+    private const double CloseAnimationDurationMs = 170.0;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct StyleStruct
+    {
+        public uint StyleOld;
+        public uint StyleNew;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Win32Rect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MonitorInfo
+    {
+        public int CbSize;
+        public Win32Rect RcMonitor;
+        public Win32Rect RcWork;
+        public uint DwFlags;
+    }
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
+    private static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+    private static extern int GetWindowLong32(IntPtr hWnd, int nIndex);
+
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
+    private static extern IntPtr SetWindowLongPtr64(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongW")]
+    private static extern int SetWindowLong32(IntPtr hWnd, int nIndex, int dwNewLong);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsZoomed(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetMonitorInfoW(IntPtr hMonitor, ref MonitorInfo lpmi);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+
+    private static IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex)
+        => IntPtr.Size == 8 ? GetWindowLongPtr64(hWnd, nIndex) : new IntPtr(GetWindowLong32(hWnd, nIndex));
+
+    private static IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong)
+        => IntPtr.Size == 8 ? SetWindowLongPtr64(hWnd, nIndex, dwNewLong) : new IntPtr(SetWindowLong32(hWnd, nIndex, dwNewLong.ToInt32()));
+
     private GridLength _lastSidebarWidth = new(320, GridUnitType.Pixel);
     private GridLength _lastFooterHeight = new(320, GridUnitType.Pixel);
     private MainViewModel? _viewModel;
+    private IntPtr _windowHandle;
+    private Win32Properties.CustomWndProcHookCallback? _wndProcHook;
+    private bool _allowImmediateClose;
+    private bool _isClosingAnimationRunning;
 
     public MainWindow()
     {
@@ -69,6 +159,266 @@ public partial class MainWindow : Window
         else
         {
             Classes.Remove("gpu-mode");
+        }
+
+        UpdateDwmTransitions(disableNativeTransitions: !isGpu);
+    }
+
+    protected override void OnOpened(EventArgs e)
+    {
+        base.OnOpened(e);
+        InitializeNativeWindowTransitions();
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        if (OperatingSystem.IsWindows() && _wndProcHook != null)
+        {
+            Win32Properties.RemoveWndProcHookCallback(this, _wndProcHook);
+            _wndProcHook = null;
+        }
+
+        _windowHandle = IntPtr.Zero;
+        base.OnClosed(e);
+    }
+
+    protected override void OnClosing(WindowClosingEventArgs e)
+    {
+        base.OnClosing(e);
+
+        if (e.Cancel || _allowImmediateClose)
+        {
+            return;
+        }
+
+        // Skip custom close motion in CPU mode, when minimized/hidden, or during OS/app shutdown.
+        bool shouldAnimate = HardwareGraphicsService.Instance.IsGpuMotionActive &&
+                             IsVisible &&
+                             WindowState != WindowState.Minimized &&
+                             e.CloseReason is not (WindowCloseReason.OSShutdown or WindowCloseReason.ApplicationShutdown);
+
+        if (!shouldAnimate)
+        {
+            return;
+        }
+
+        e.Cancel = true;
+
+        if (_isClosingAnimationRunning)
+        {
+            return;
+        }
+
+        _isClosingAnimationRunning = true;
+        _ = RunCloseAnimationAndCloseAsync();
+    }
+
+    private void InitializeNativeWindowTransitions()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        _windowHandle = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+        if (_windowHandle == IntPtr.Zero)
+        {
+            return;
+        }
+
+        // Avalonia 12's WindowDecorations="BorderOnly" strips WS_DLGFRAME and WS_SYSMENU
+        // both initially and whenever WindowState changes, which disables native DWM
+        // minimize/restore/maximize animations. Preserve those flags via WM_STYLECHANGING
+        // while handling WM_NCCALCSIZE so no 8px non-client border hides the bottom rounded corners.
+        if (_wndProcHook == null)
+        {
+            _wndProcHook = OnWin32WndProcHook;
+            Win32Properties.AddWndProcHookCallback(this, _wndProcHook);
+        }
+
+        EnsureCaptionAndSysMenuStyles(_windowHandle);
+        ApplyRoundedWindowCorners(_windowHandle);
+        UpdateDwmTransitions(disableNativeTransitions: !HardwareGraphicsService.Instance.IsGpuMotionActive);
+        SetWindowPos(
+            _windowHandle,
+            IntPtr.Zero,
+            0,
+            0,
+            0,
+            0,
+            SwpNoMove | SwpNoSize | SwpNoZOrder | SwpNoActivate | SwpFrameChanged);
+    }
+
+    private static void ApplyRoundedWindowCorners(IntPtr hwnd)
+    {
+        if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000))
+        {
+            return;
+        }
+
+        int cornerPreference = DwmwcpRound;
+        _ = DwmSetWindowAttribute(hwnd, DwmwaWindowCornerPreference, ref cornerPreference, sizeof(int));
+    }
+
+    private IntPtr OnWin32WndProcHook(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg == WmStyleChanging && wParam.ToInt64() == GwlStyle && lParam != IntPtr.Zero)
+        {
+            var styleStruct = Marshal.PtrToStructure<StyleStruct>(lParam);
+            uint updated = styleStruct.StyleNew | WsCaption | WsSysMenu;
+            if (updated != styleStruct.StyleNew)
+            {
+                styleStruct.StyleNew = updated;
+                Marshal.StructureToPtr(styleStruct, lParam, false);
+            }
+        }
+        else if (msg == WmNcCalcSize && wParam != IntPtr.Zero && lParam != IntPtr.Zero)
+        {
+            // Removing the non-client frame aligns the rendered surface flush with the DWM rounded
+            // window bounds on all four corners. When maximized, clamp rgrc[0] to rcWork so nothing
+            // clips off-screen or covers the taskbar.
+            if (IsZoomed(hWnd))
+            {
+                IntPtr monitor = MonitorFromWindow(hWnd, MonitorDefaultToNearest);
+                var info = new MonitorInfo { CbSize = Marshal.SizeOf<MonitorInfo>() };
+                if (monitor != IntPtr.Zero && GetMonitorInfoW(monitor, ref info))
+                {
+                    Marshal.StructureToPtr(info.RcWork, lParam, false);
+                }
+            }
+
+            handled = true;
+            return IntPtr.Zero;
+        }
+
+        return IntPtr.Zero;
+    }
+
+    private static void EnsureCaptionAndSysMenuStyles(IntPtr hwnd)
+    {
+        long currentStyle = GetWindowLongPtr(hwnd, GwlStyle).ToInt64();
+        long targetStyle = currentStyle | WsCaption | WsSysMenu;
+        if (targetStyle != currentStyle)
+        {
+            SetWindowLongPtr(hwnd, GwlStyle, new IntPtr(targetStyle));
+        }
+    }
+
+    private void UpdateDwmTransitions(bool disableNativeTransitions)
+    {
+        if (!OperatingSystem.IsWindows() || _windowHandle == IntPtr.Zero)
+        {
+            return;
+        }
+
+        int value = disableNativeTransitions ? 1 : 0;
+        _ = DwmSetWindowAttribute(_windowHandle, DwmwaTransitionsForceDisabled, ref value, sizeof(int));
+    }
+
+    private async Task RunCloseAnimationAndCloseAsync()
+    {
+        try
+        {
+            Control? root = WindowRootGrid ?? Content as Control;
+            ScaleTransform? scaleTransform = null;
+            TranslateTransform? translateTransform = null;
+
+            if (root != null)
+            {
+                root.IsHitTestVisible = false;
+                root.RenderTransformOrigin = new RelativePoint(0.5, 0.5, RelativeUnit.Relative);
+                scaleTransform = new ScaleTransform(1.0, 1.0);
+                translateTransform = new TranslateTransform(0.0, 0.0);
+                var group = new TransformGroup();
+                group.Children.Add(scaleTransform);
+                group.Children.Add(translateTransform);
+                root.RenderTransform = group;
+            }
+
+            bool useWin32LayeredFade = OperatingSystem.IsWindows() && _windowHandle != IntPtr.Zero;
+            if (useWin32LayeredFade)
+            {
+                // Apply WS_EX_LAYERED transiently only during close so DXGI swap chain latency
+                // is completely unaffected during normal editing sessions.
+                long exStyle = GetWindowLongPtr(_windowHandle, GwlExStyle).ToInt64();
+                if ((exStyle & WsExLayered) == 0)
+                {
+                    SetWindowLongPtr(_windowHandle, GwlExStyle, new IntPtr(exStyle | WsExLayered));
+                }
+                SetLayeredWindowAttributes(_windowHandle, 0, 255, LwaAlpha);
+            }
+
+            var stopwatch = Stopwatch.StartNew();
+            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            bool animationFinished = false;
+
+            void Step(TimeSpan _)
+            {
+                if (animationFinished || (useWin32LayeredFade && _windowHandle == IntPtr.Zero))
+                {
+                    return;
+                }
+
+                double progress = Math.Clamp(stopwatch.Elapsed.TotalMilliseconds / CloseAnimationDurationMs, 0.0, 1.0);
+                double eased = progress * progress; // Quadratic ease-in for a crisp exit
+
+                if (useWin32LayeredFade)
+                {
+                    byte alpha = (byte)Math.Round(255.0 * (1.0 - eased));
+                    SetLayeredWindowAttributes(_windowHandle, 0, alpha, LwaAlpha);
+                }
+                else if (root != null)
+                {
+                    root.Opacity = 1.0 - eased;
+                }
+
+                if (scaleTransform != null && translateTransform != null)
+                {
+                    double scale = 1.0 - (0.035 * eased);
+                    scaleTransform.ScaleX = scale;
+                    scaleTransform.ScaleY = scale;
+                    translateTransform.Y = 12.0 * eased;
+                }
+
+                if (progress >= 1.0)
+                {
+                    animationFinished = true;
+                    tcs.TrySetResult();
+                }
+                else
+                {
+                    RequestAnimationFrame(Step);
+                }
+            }
+
+            RequestAnimationFrame(Step);
+
+            // Guarantee completion even if vsync stops firing (e.g., monitor sleep / headless)
+            using (var timeoutCts = new System.Threading.CancellationTokenSource())
+            {
+                var delayTask = Task.Delay((int)CloseAnimationDurationMs + 220, timeoutCts.Token);
+                await Task.WhenAny(tcs.Task, delayTask);
+                timeoutCts.Cancel();
+            }
+
+            animationFinished = true;
+
+            if (useWin32LayeredFade && _windowHandle != IntPtr.Zero)
+            {
+                SetLayeredWindowAttributes(_windowHandle, 0, 0, LwaAlpha);
+                // Prevent DWM from playing a second native close animation after fading to zero
+                UpdateDwmTransitions(disableNativeTransitions: true);
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MainWindow] Close animation error: {ex.Message}");
+        }
+        finally
+        {
+            _allowImmediateClose = true;
+            _isClosingAnimationRunning = false;
+            Dispatcher.UIThread.Post(Close);
         }
     }
 
