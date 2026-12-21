@@ -2982,7 +2982,14 @@ public partial class MainViewModel : ViewModelBase
     {
         if (Avalonia.Application.Current?.ApplicationLifetime is Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime desktop)
         {
-            desktop.Shutdown();
+            if (desktop.MainWindow != null)
+            {
+                desktop.MainWindow.Close();
+            }
+            else
+            {
+                desktop.Shutdown();
+            }
         }
     }
 }
