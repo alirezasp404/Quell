@@ -45,7 +45,7 @@
                                           Click="OnRunInTerminalClicked" />
                                 <Separator />
                                 <MenuItem Header="Cut" InputGesture="Ctrl+X" Command="{Binding $parent[ae:TextEditor].Cut}" />
-                                <MenuItem Header="Copy" InputGesture="Ctrl+C" Command="{Binding $parent[ae:TextEditor].Copy}" />
+                                <MenuItem Header="Copy" InputGesture="Ctrl+C" Click="OnCopyClicked" />
                                 <MenuItem Header="Paste" InputGesture="Ctrl+V" Command="{Binding $parent[ae:TextEditor].Paste}" />
                                 <Separator />
                                 <MenuItem Header="Select All" InputGesture="Ctrl+A" Command="{Binding $parent[ae:TextEditor].SelectAll}" />

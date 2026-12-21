@@ -213,11 +213,26 @@ public partial class DatabaseConnectionTreeNode : SidebarTreeNodeBase
         // When user clicks "+" on a disconnected database, auto-connect and load tables
         PropertyChanged += (_, e) =>
         {
-            if (e.PropertyName == nameof(IsExpanded) && IsExpanded && !IsConnected && ExpandConnectAction != null)
+            if (e.PropertyName == nameof(IsExpanded) && IsExpanded && !IsConnected && !IsLoading && ExpandConnectAction != null)
             {
-                _ = ExpandConnectAction(this);
+                _ = SafeExpandConnectAsync();
             }
         };
+    }
+
+    private async Task SafeExpandConnectAsync()
+    {
+        try
+        {
+            if (ExpandConnectAction != null)
+            {
+                await ExpandConnectAction(this);
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[DatabaseConnectionTreeNode] ExpandConnect error: {ex.Message}");
+        }
     }
 
     private void WireTableNodeActions(TableTreeNode node, Func<TableTreeNode, Task>? executeAction)
@@ -238,7 +253,11 @@ public partial class DatabaseConnectionTreeNode : SidebarTreeNodeBase
 
         if (TablesFolder != null && AllTableNodes.Count > 0)
         {
-            var existingMap = AllTableNodes.ToDictionary(n => n.FullName, StringComparer.OrdinalIgnoreCase);
+            var existingMap = new Dictionary<string, TableTreeNode>(StringComparer.OrdinalIgnoreCase);
+            foreach (var n in AllTableNodes)
+            {
+                existingMap[n.FullName] = n;
+            }
             var updatedNodes = new List<TableTreeNode>();
 
             foreach (var table in tableList)
@@ -557,6 +576,10 @@ public partial class TableTreeNode : SidebarTreeNodeBase
                 try
                 {
                     await LoadMetadataAction(this);
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[TableTreeNode] LoadMetadata error: {ex.Message}");
                 }
                 finally
                 {

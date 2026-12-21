@@ -555,12 +555,12 @@
                             <MenuItem.Icon>
                                 <materialIcons:MaterialIcon Kind="PencilOutline" Width="13" Height="13" />
                             </MenuItem.Icon>
-                            <MenuItem Header="Undo" InputGesture="Ctrl+Z" />
-                            <MenuItem Header="Redo" InputGesture="Ctrl+Y" />
+                            <MenuItem Header="Undo" InputGesture="Ctrl+Z" Click="OnEditUndoClicked" />
+                            <MenuItem Header="Redo" InputGesture="Ctrl+Y" Click="OnEditRedoClicked" />
                             <Separator />
-                            <MenuItem Header="Cut" InputGesture="Ctrl+X" />
-                            <MenuItem Header="Copy" InputGesture="Ctrl+C" />
-                            <MenuItem Header="Paste" InputGesture="Ctrl+V" />
+                            <MenuItem Header="Cut" InputGesture="Ctrl+X" Click="OnEditCutClicked" />
+                            <MenuItem Header="Copy" InputGesture="Ctrl+C" Click="OnEditCopyClicked" />
+                            <MenuItem Header="Paste" InputGesture="Ctrl+V" Click="OnEditPasteClicked" />
                         </MenuItem>
 
                         <!-- Database Management & Tools Menu -->

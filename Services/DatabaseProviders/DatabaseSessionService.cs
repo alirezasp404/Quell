@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Data;
 using System.Data.Common;
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -54,10 +55,11 @@ public class DatabaseSessionService
 
     public IReadOnlyList<TableMetadata> GetActiveCachedTables()
     {
-        if (ActiveSession == null) return Array.Empty<TableMetadata>();
+        var active = _activeSession;
+        if (active == null) return Array.Empty<TableMetadata>();
         lock (_cachedTables)
         {
-            if (_cachedTables.TryGetValue(ActiveSession.Key, out var list))
+            if (_cachedTables.TryGetValue(active.Key, out var list))
             {
                 return list;
             }
@@ -67,10 +69,11 @@ public class DatabaseSessionService
 
     public IReadOnlyList<TableMetadata> GetActiveCachedRoutines()
     {
-        if (ActiveSession == null) return Array.Empty<TableMetadata>();
+        var active = _activeSession;
+        if (active == null) return Array.Empty<TableMetadata>();
         lock (_cachedRoutines)
         {
-            if (_cachedRoutines.TryGetValue(ActiveSession.Key, out var list))
+            if (_cachedRoutines.TryGetValue(active.Key, out var list))
             {
                 return list;
             }
@@ -78,12 +81,27 @@ public class DatabaseSessionService
         return Array.Empty<TableMetadata>();
     }
 
-    public OpenDatabaseSession? ActiveSession { get; private set; }
+    private volatile OpenDatabaseSession? _activeSession;
 
-    public bool IsConnected => ActiveSession != null && ActiveSession.Connection.State == ConnectionState.Open;
-    public DatabaseConnectionConfig? ActiveConfig => ActiveSession?.Config;
-    public IDatabaseProvider? ActiveProvider => ActiveSession?.Provider;
-    public string? ServerVersion => ActiveSession?.ServerVersion;
+    public OpenDatabaseSession? ActiveSession => _activeSession;
+
+    private static bool SafeIsOpen([NotNullWhen(true)] OpenDatabaseSession? session)
+    {
+        if (session == null) return false;
+        try
+        {
+            return session.Connection.State == ConnectionState.Open;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public bool IsConnected => SafeIsOpen(_activeSession);
+    public DatabaseConnectionConfig? ActiveConfig => _activeSession?.Config;
+    public IDatabaseProvider? ActiveProvider => _activeSession?.Provider;
+    public string? ServerVersion => _activeSession?.ServerVersion;
 
     public IReadOnlyList<OpenDatabaseSession> OpenSessions
     {
@@ -100,19 +118,21 @@ public class DatabaseSessionService
     {
         get
         {
-            if (!IsConnected || ActiveConfig == null)
+            var active = _activeSession;
+            var config = active?.Config;
+            if (!SafeIsOpen(active) || config == null)
             {
                 return "Disconnected";
             }
 
-            if (ActiveProvider?.IsFileBased == true)
+            if (active?.Provider?.IsFileBased == true)
             {
-                string name = System.IO.Path.GetFileName(ActiveConfig.FilePath);
+                string name = System.IO.Path.GetFileName(config.FilePath);
                 if (string.IsNullOrEmpty(name)) name = ":memory:";
                 return name;
             }
 
-            return !string.IsNullOrWhiteSpace(ActiveConfig.Database) ? ActiveConfig.Database : ActiveConfig.Server;
+            return !string.IsNullOrWhiteSpace(config.Database) ? config.Database : config.Server;
         }
     }
 
@@ -120,18 +140,20 @@ public class DatabaseSessionService
     {
         get
         {
-            if (ActiveConfig == null)
+            var active = _activeSession;
+            var config = active?.Config;
+            if (config == null)
             {
                 return "(No Connection)";
             }
 
-            if (ActiveProvider?.IsFileBased == true)
+            if (active?.Provider?.IsFileBased == true)
             {
-                string name = System.IO.Path.GetFileName(ActiveConfig.FilePath);
+                string name = System.IO.Path.GetFileName(config.FilePath);
                 return string.IsNullOrEmpty(name) ? ":memory:" : name;
             }
 
-            return !string.IsNullOrWhiteSpace(ActiveConfig.Database) ? ActiveConfig.Database : ActiveConfig.Server;
+            return !string.IsNullOrWhiteSpace(config.Database) ? config.Database : config.Server;
         }
     }
 
@@ -166,7 +188,7 @@ public class DatabaseSessionService
         if (string.IsNullOrEmpty(sessionKey)) return false;
         lock (_openSessions)
         {
-            return _openSessions.TryGetValue(sessionKey, out var s) && s.Connection.State == ConnectionState.Open;
+            return _openSessions.TryGetValue(sessionKey, out var s) && SafeIsOpen(s);
         }
     }
 
@@ -174,23 +196,25 @@ public class DatabaseSessionService
     {
         if (string.IsNullOrEmpty(sessionKey)) return false;
         bool changed = false;
+        OpenDatabaseSession? activated = null;
         lock (_openSessions)
         {
-            if (_openSessions.TryGetValue(sessionKey, out var session) && session.Connection.State == ConnectionState.Open)
+            if (_openSessions.TryGetValue(sessionKey, out var session) && SafeIsOpen(session))
             {
-                if (ActiveSession == session) return true;
-                ActiveSession = session;
+                if (_activeSession == session) return true;
+                _activeSession = session;
+                activated = session;
                 changed = true;
             }
         }
 
-        if (changed)
+        if (changed && activated != null)
         {
             lock (_cachedTables)
             {
-                if (ActiveSession != null && _cachedTables.TryGetValue(ActiveSession.Key, out var cached))
+                if (_cachedTables.TryGetValue(activated.Key, out var cached))
                 {
-                    SqlKeywordsService.Instance.UpdateActiveTables(ActiveSession.Config.Database, cached);
+                    SqlKeywordsService.Instance.UpdateActiveTables(activated.Config.Database, cached);
                 }
             }
             NotifyConnectionChanged();
@@ -210,11 +234,11 @@ public class DatabaseSessionService
             // Check if already open and active
             lock (_openSessions)
             {
-                if (_openSessions.TryGetValue(key, out var existing) && existing.Connection.State == ConnectionState.Open)
+                if (_openSessions.TryGetValue(key, out var existing) && SafeIsOpen(existing))
                 {
-                    if (ActiveSession != existing)
+                    if (_activeSession != existing)
                     {
-                        ActiveSession = existing;
+                        _activeSession = existing;
                         shouldNotify = true;
                     }
                     return new ConnectionTestResult
@@ -244,12 +268,22 @@ public class DatabaseSessionService
                 ServerVersion = testResult.ServerVersion
             };
 
+            OpenDatabaseSession? replacedSession = null;
             lock (_openSessions)
             {
+                if (_openSessions.TryGetValue(key, out var prev) && prev != session)
+                {
+                    replacedSession = prev;
+                }
                 _openSessions[key] = session;
+                _activeSession = session;
             }
 
-            ActiveSession = session;
+            if (replacedSession != null)
+            {
+                DisposeSessionSafely(replacedSession);
+            }
+
             shouldNotify = true;
             return testResult;
         }
@@ -272,6 +306,24 @@ public class DatabaseSessionService
         }
     }
 
+    private static void DisposeSessionSafely(OpenDatabaseSession session)
+    {
+        try
+        {
+            if (session.Connection.State != ConnectionState.Closed)
+            {
+                session.Connection.Close();
+            }
+        }
+        catch { }
+
+        try
+        {
+            session.Connection.Dispose();
+        }
+        catch { }
+    }
+
     public async Task DisconnectAsync(string? sessionKey = null)
     {
         bool shouldNotify = false;
@@ -280,7 +332,7 @@ public class DatabaseSessionService
         {
             if (string.IsNullOrEmpty(sessionKey))
             {
-                sessionKey = ActiveSession?.Key;
+                sessionKey = _activeSession?.Key;
             }
 
             if (string.IsNullOrEmpty(sessionKey))
@@ -296,31 +348,26 @@ public class DatabaseSessionService
                     _openSessions.Remove(sessionKey);
                     shouldNotify = true;
                 }
+
+                if (_activeSession?.Key == sessionKey)
+                {
+                    _activeSession = _openSessions.Values.FirstOrDefault(SafeIsOpen) ?? _openSessions.Values.FirstOrDefault();
+                    shouldNotify = true;
+                }
+            }
+
+            lock (_cachedTables)
+            {
+                _cachedTables.Remove(sessionKey);
+            }
+            lock (_cachedRoutines)
+            {
+                _cachedRoutines.Remove(sessionKey);
             }
 
             if (sessionToClose != null)
             {
-                try
-                {
-                    if (sessionToClose.Connection.State != ConnectionState.Closed)
-                    {
-                        sessionToClose.Connection.Close();
-                    }
-                    sessionToClose.Connection.Dispose();
-                }
-                catch
-                {
-                    // Ignore disposal errors
-                }
-            }
-
-            if (ActiveSession?.Key == sessionKey)
-            {
-                lock (_openSessions)
-                {
-                    ActiveSession = _openSessions.Values.FirstOrDefault();
-                }
-                shouldNotify = true;
+                DisposeSessionSafely(sessionToClose);
             }
         }
         finally
@@ -343,20 +390,21 @@ public class DatabaseSessionService
             {
                 sessions = _openSessions.Values.ToList();
                 _openSessions.Clear();
-                ActiveSession = null;
+                _activeSession = null;
+            }
+
+            lock (_cachedTables)
+            {
+                _cachedTables.Clear();
+            }
+            lock (_cachedRoutines)
+            {
+                _cachedRoutines.Clear();
             }
 
             foreach (var s in sessions)
             {
-                try
-                {
-                    if (s.Connection.State != ConnectionState.Closed)
-                    {
-                        s.Connection.Close();
-                    }
-                    s.Connection.Dispose();
-                }
-                catch { }
+                DisposeSessionSafely(s);
             }
         }
         finally
@@ -378,7 +426,8 @@ public class DatabaseSessionService
         }
         lock (_openSessions)
         {
-            return ActiveSession ?? _openSessions.Values.FirstOrDefault(s => s.Connection.State == ConnectionState.Open);
+            var active = _activeSession;
+            return active ?? _openSessions.Values.FirstOrDefault(SafeIsOpen);
         }
     }
 
@@ -392,11 +441,11 @@ public class DatabaseSessionService
         try
         {
             var session = ResolveSession(sessionKey);
-            if (session == null || session.Connection.State != ConnectionState.Open)
+            if (!SafeIsOpen(session))
             {
                 return fallback;
             }
-            return await action(session, cancellationToken).ConfigureAwait(false);
+            return await action(session!, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -410,7 +459,7 @@ public class DatabaseSessionService
         try
         {
             var session = ResolveSession(sessionKey);
-            if (session == null || session.Connection.State != ConnectionState.Open)
+            if (!SafeIsOpen(session))
             {
                 return new List<TableMetadata>();
             }
@@ -477,7 +526,7 @@ public class DatabaseSessionService
                 _cachedTables[session.Key] = list;
             }
 
-            if (ActiveSession?.Key == session.Key)
+            if (_activeSession?.Key == session.Key)
             {
                 SqlKeywordsService.Instance.UpdateActiveTables(session.Config.Database, list);
             }
@@ -565,7 +614,7 @@ public class DatabaseSessionService
         try
         {
             var session = ResolveSession(sessionKey);
-            if (session == null || session.Connection.State != ConnectionState.Open)
+            if (!SafeIsOpen(session))
             {
                 return new List<TableMetadata>();
             }
@@ -636,24 +685,25 @@ public class DatabaseSessionService
         if (string.IsNullOrWhiteSpace(databaseName)) return false;
 
         var session = ResolveSession(sessionKey);
-        if (session == null || session.Connection.State != ConnectionState.Open) return false;
+        if (!SafeIsOpen(session)) return false;
+        var activeSession = session!;
 
-        if (session.Config.DatabaseType == DatabaseType.MSSQL || session.Config.DatabaseType == DatabaseType.MySQL)
+        if (activeSession.Config.DatabaseType == DatabaseType.MSSQL || activeSession.Config.DatabaseType == DatabaseType.MySQL)
         {
-            string formattedDb = QueryResultTableViewModel.FormatIdentifier(databaseName, session.Config.DatabaseType);
-            var res = await ExecuteQueryAsync($"USE {formattedDb};", session.Key, cancellationToken).ConfigureAwait(false);
+            string formattedDb = QueryResultTableViewModel.FormatIdentifier(databaseName, activeSession.Config.DatabaseType);
+            var res = await ExecuteQueryAsync($"USE {formattedDb};", activeSession.Key, cancellationToken).ConfigureAwait(false);
             if (res.Success)
             {
-                session.Config = session.Config with { Database = databaseName };
+                activeSession.Config = activeSession.Config with { Database = databaseName };
                 NotifyConnectionChanged();
                 return true;
             }
             return false;
         }
 
-        if (session.Config.DatabaseType == DatabaseType.PostgreSQL)
+        if (activeSession.Config.DatabaseType == DatabaseType.PostgreSQL)
         {
-            var newConfig = session.Config with { Id = 0, Database = databaseName };
+            var newConfig = activeSession.Config with { Id = 0, Database = databaseName };
             var connRes = await ConnectAsync(newConfig, cancellationToken).ConfigureAwait(false);
             return connRes.Success;
         }
@@ -667,7 +717,7 @@ public class DatabaseSessionService
         try
         {
             var session = ResolveSession(sessionKey);
-            if (session == null || session.Connection.State != ConnectionState.Open)
+            if (!SafeIsOpen(session))
             {
                 return new List<string>();
             }
@@ -737,7 +787,7 @@ public class DatabaseSessionService
         try
         {
             var session = ResolveSession(sessionKey);
-            if (session == null || session.Connection.State != ConnectionState.Open)
+            if (!SafeIsOpen(session))
             {
                 return new List<string>();
             }
@@ -850,7 +900,7 @@ public class DatabaseSessionService
         try
         {
             var session = ResolveSession(sessionKey);
-            if (session == null || session.Connection.State != ConnectionState.Open)
+            if (!SafeIsOpen(session))
             {
                 return new List<(string, string)>();
             }
@@ -936,7 +986,7 @@ public class DatabaseSessionService
         try
         {
             var session = ResolveSession(sessionKey);
-            if (session == null || session.Connection.State != ConnectionState.Open)
+            if (!SafeIsOpen(session))
             {
                 return new List<ForeignKeyRelation>();
             }
@@ -1125,7 +1175,7 @@ public class DatabaseSessionService
         try
         {
             var session = ResolveSession(sessionKey);
-            if (session == null || session.Connection.State != ConnectionState.Open)
+            if (!SafeIsOpen(session))
             {
                 return new QueryExecutionResult
                 {

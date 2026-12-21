@@ -320,4 +320,39 @@ public partial class NavbarComponent : UserControl
         var btn = this.FindControl<Button>("DatabaseSwitcherButton");
         btn?.Flyout?.Hide();
     }
+
+    private EditorComponent? FindActiveEditor()
+    {
+        var topLevel = TopLevel.GetTopLevel(this) ?? _hostWindow;
+        return topLevel?.GetVisualDescendants().OfType<EditorComponent>().FirstOrDefault();
+    }
+
+    private void OnEditUndoClicked(object? sender, RoutedEventArgs e)
+    {
+        FindActiveEditor()?.UndoEdit();
+    }
+
+    private void OnEditRedoClicked(object? sender, RoutedEventArgs e)
+    {
+        FindActiveEditor()?.RedoEdit();
+    }
+
+    private void OnEditCutClicked(object? sender, RoutedEventArgs e)
+    {
+        FindActiveEditor()?.CutSelection();
+    }
+
+    private async void OnEditCopyClicked(object? sender, RoutedEventArgs e)
+    {
+        var editor = FindActiveEditor();
+        if (editor != null)
+        {
+            await editor.CopySelectionAsync();
+        }
+    }
+
+    private void OnEditPasteClicked(object? sender, RoutedEventArgs e)
+    {
+        FindActiveEditor()?.PasteClipboard();
+    }
 }

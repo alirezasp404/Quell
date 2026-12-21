@@ -398,7 +398,7 @@ public partial class MainWindow : Window
         // Export Data
         if (ShortcutService.Instance.IsMatch(ShortcutActions.ExportData, e) || (e.Key == Key.E && e.KeyModifiers == KeyModifiers.Control))
         {
-            _viewModel.ExportModal.OpenCommand.Execute(null);
+            _viewModel.OpenExportResultsModalCommand.Execute(null);
             e.Handled = true;
 
         }

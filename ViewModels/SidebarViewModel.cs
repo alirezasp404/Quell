@@ -332,13 +332,23 @@ public partial class SidebarViewModel : ViewModelBase
     public event Action<ConnectionRecord>? ConnectionDeleted;
     public event Action<ConnectionRecord>? ConnectionDisconnected;
 
+    private bool _isRefreshing;
+    private bool _refreshRequestedAgain;
+
     public SidebarViewModel()
     {
         DatabaseSessionService.Instance.ConnectionChanged += () =>
         {
             Avalonia.Threading.Dispatcher.UIThread.Post(async () =>
             {
-                await RefreshAsync();
+                try
+                {
+                    await RefreshAsync();
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[SidebarViewModel] ConnectionChanged refresh error: {ex.Message}");
+                }
             });
         };
     }
@@ -402,6 +412,11 @@ public partial class SidebarViewModel : ViewModelBase
 
     private void ApplyFilter()
     {
+        // Preserve folder expanded states BEFORE clearing FilteredDatabaseNodes
+        var prevFolderExpanded = FilteredDatabaseNodes
+            .OfType<ConnectionFolderTreeNode>()
+            .ToDictionary(f => f.Name, f => f.IsExpanded, StringComparer.OrdinalIgnoreCase);
+
         FilteredTables.Clear();
         FilteredDatabaseNodes.Clear();
         var filter = TableSearchFilter?.Trim().ToLowerInvariant();
@@ -423,11 +438,6 @@ public partial class SidebarViewModel : ViewModelBase
                 FilteredTables.Add(t);
             }
         }
-
-        // Preserve folder expanded states
-        var prevFolderExpanded = FilteredDatabaseNodes
-            .OfType<ConnectionFolderTreeNode>()
-            .ToDictionary(f => f.Name, f => f.IsExpanded, StringComparer.OrdinalIgnoreCase);
 
         var folderNodes = new System.Collections.Generic.Dictionary<string, ConnectionFolderTreeNode>(StringComparer.OrdinalIgnoreCase);
         if (string.IsNullOrEmpty(filter))
@@ -668,7 +678,37 @@ public partial class SidebarViewModel : ViewModelBase
     [RelayCommand]
     public async Task RefreshAsync()
     {
+        if (!Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
+        {
+            await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(RefreshAsync);
+            return;
+        }
+
+        if (_isRefreshing)
+        {
+            _refreshRequestedAgain = true;
+            return;
+        }
+
+        _isRefreshing = true;
         IsLoading = true;
+        try
+        {
+            do
+            {
+                _refreshRequestedAgain = false;
+                await RefreshInternalAsync();
+            } while (_refreshRequestedAgain);
+        }
+        finally
+        {
+            _isRefreshing = false;
+            IsLoading = false;
+        }
+    }
+
+    private async Task RefreshInternalAsync()
+    {
         try
         {
             // Load saved connections & connection folders from SQLite
@@ -725,11 +765,21 @@ public partial class SidebarViewModel : ViewModelBase
                 if (isOpen)
                 {
                     var dbTables = await Task.Run(() => DatabaseSessionService.Instance.GetTablesAsync(key));
+                    if (!DatabaseNodes.Contains(existing) || !DatabaseSessionService.Instance.IsSessionOpen(key))
+                    {
+                        existing.IsConnected = false;
+                        existing.IsActive = false;
+                        existing.ClearTables();
+                        continue;
+                    }
                     existing.LoadTables(dbTables, ExecuteTableLast100Async);
                     if (ExplorerCategory == "Procs")
                     {
                         var routines = await Task.Run(() => DatabaseSessionService.Instance.GetRoutinesAsync(key));
-                        existing.LoadRoutines(routines, OpenProcedureNodeAsync);
+                        if (DatabaseNodes.Contains(existing) && DatabaseSessionService.Instance.IsSessionOpen(key))
+                        {
+                            existing.LoadRoutines(routines, OpenProcedureNodeAsync);
+                        }
                     }
                 }
                 else
@@ -740,12 +790,13 @@ public partial class SidebarViewModel : ViewModelBase
 
             // Active session state
             var session = DatabaseSessionService.Instance;
-            if (session.IsConnected && session.ActiveConfig != null)
+            var activeConfig = session.ActiveConfig;
+            if (session.IsConnected && activeConfig != null)
             {
                 IsConnected = true;
                 ConnectionTitle = session.ConnectionDisplayText;
-                DatabaseType = session.ActiveConfig.DatabaseType;
-                DatabaseName = session.ActiveConfig.Database;
+                DatabaseType = activeConfig.DatabaseType;
+                DatabaseName = activeConfig.Database;
                 ServerVersion = session.ServerVersion ?? "Connected";
 
                 var activeNode = DatabaseNodes.FirstOrDefault(n => n.IsActive);
@@ -799,16 +850,12 @@ public partial class SidebarViewModel : ViewModelBase
         {
             StatusText = $"Error: {ex.Message}";
         }
-        finally
-        {
-            IsLoading = false;
-        }
     }
 
     [RelayCommand]
     public async Task ConnectDatabaseNodeAsync(DatabaseConnectionTreeNode? node)
     {
-        if (node == null) return;
+        if (node == null || node.IsLoading) return;
 
         if (!node.IsConnected)
         {
@@ -1253,26 +1300,38 @@ public partial class SidebarViewModel : ViewModelBase
     {
         if (record == null) return;
 
-        var config = new DatabaseConnectionConfig
+        try
         {
-            Id = record.Id,
-            DatabaseType = record.DatabaseType,
-            Server = record.Server,
-            Port = record.Port,
-            Database = record.DatabaseName,
-            AuthType = record.AuthType,
-            Username = record.Username,
-            Password = record.Password ?? string.Empty,
-            FilePath = record.Server,
-            TrustServerCertificate = true
-        };
+            var config = new DatabaseConnectionConfig
+            {
+                Id = record.Id,
+                DatabaseType = record.DatabaseType,
+                Server = record.Server,
+                Port = record.Port,
+                Database = record.DatabaseName,
+                AuthType = record.AuthType,
+                Username = record.Username,
+                Password = record.Password ?? string.Empty,
+                FilePath = record.Server,
+                TrustServerCertificate = true
+            };
 
-        var result = await DatabaseSessionService.Instance.ConnectAsync(config);
-        if (result.Success)
+            var result = await DatabaseSessionService.Instance.ConnectAsync(config);
+            if (result.Success)
+            {
+                await SqlKeywordsService.Instance.LoadKeywordsFromDatabaseAsync(config.DatabaseType);
+                await RefreshAsync();
+                RequestActivateConnection?.Invoke(record);
+            }
+            else
+            {
+                StatusText = $"Failed: {result.Message}";
+            }
+        }
+        catch (Exception ex)
         {
-            await SqlKeywordsService.Instance.LoadKeywordsFromDatabaseAsync(config.DatabaseType);
-            await RefreshAsync();
-            RequestActivateConnection?.Invoke(record);
+            Console.WriteLine($"[SidebarViewModel] ConnectSavedConnection error: {ex.Message}");
+            StatusText = $"Error: {ex.Message}";
         }
     }
 

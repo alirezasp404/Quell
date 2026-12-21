@@ -130,13 +130,16 @@ public static class ClipboardService
                             {
                                 Marshal.Copy(text.ToCharArray(), 0, target, text.Length);
                                 Marshal.WriteInt16(target + (text.Length * 2), 0);
-                                SetClipboardData(CF_UNICODETEXT, hGlobal);
-                                hGlobal = IntPtr.Zero; // ownership successfully transferred to system
-                                return true;
                             }
                             finally
                             {
-                                GlobalUnlock(target);
+                                GlobalUnlock(hGlobal);
+                            }
+
+                            if (SetClipboardData(CF_UNICODETEXT, hGlobal) != IntPtr.Zero)
+                            {
+                                hGlobal = IntPtr.Zero; // ownership successfully transferred to system
+                                return true;
                             }
                         }
 

@@ -35,7 +35,7 @@ public class SqlKeywordsService
     public void ClearActiveTables()
     {
         ActiveDatabaseName = string.Empty;
-        ActiveTables.Clear();
+        ActiveTables = new List<TableMetadata>();
     }
 
     public SqlKeywordsService()
